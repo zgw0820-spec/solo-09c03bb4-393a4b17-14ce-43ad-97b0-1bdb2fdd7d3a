@@ -88,12 +88,19 @@
   </div>
 
   <div class="card">
-    <h2>换签单台账（含重启找回的）</h2>
+    <h2>换签单台账（含重启找回的） <span class="mut" id="ordersHint"></span></h2>
+    <div>
+      <input id="qOrder" placeholder="按单号查旧单（如 JD-DEMO-0001）" style="max-width:300px;display:inline-block">
+      <button onclick="queryOrder()">查单</button>
+      <span class="mut">查单与重试按单号走磁盘索引，不通读 WAL，也不随历史单量占内存。</span>
+    </div>
+    <div class="log" id="logQuery"></div>
     <table id="tblOrders"><thead><tr><th>单号</th><th>仪表</th><th>旧封签(作废)</th><th>新封签</th><th>WAL序号</th><th>时间</th></tr></thead><tbody></tbody></table>
   </div>
 </main>
 <script>
 const $ = id => document.getElementById(id);
+const ORDERS_LIMIT = 50;  // 台账表只拉最近一段；更早旧单用“查单”按单号点查
 let lastPid = null;
 
 async function jfetch(method, url, body){
@@ -181,7 +188,7 @@ async function tornExit(){
 
 async function refresh(){
   try {
-    const s = (await jfetch('GET','/api/state')).body;
+    const s = (await jfetch('GET','/api/state?orders_limit='+ORDERS_LIMIT)).body;
     lastPid = s.pid;
     const w = s.wal, rc = w.recovery;
     $('walbar').textContent =
@@ -194,8 +201,21 @@ async function refresh(){
       `<tr><td>${p.seal}</td><td>${p.status==='unused'?'<span class="pill ok">未用</span>':'<span class="pill err">已用</span>'}</td></tr>`).join('');
     $('tblOrders').querySelector('tbody').innerHTML = s.orders.map(o =>
       `<tr><td>${o.order_no}</td><td>${o.instrument}</td><td>${o.old_seal}</td><td><b>${o.new_seal}</b></td><td>${o.seq}</td><td>${new Date(o.ts*1000).toLocaleString('zh-CN',{hour12:false})}</td></tr>`).join('');
+    $('ordersHint').textContent = `（共 ${s.orders_count} 笔，列表显示最近 ${s.orders.length} 笔）`;
   } catch(e) {
     $('walbar').textContent = '状态获取失败：' + e;
+  }
+}
+
+async function queryOrder(){
+  const no = $('qOrder').value.trim();
+  if (!no) { log('logQuery','err','先填单号'); return; }
+  const r = await jfetch('GET','/api/orders/'+encodeURIComponent(no));
+  if (r.status===200) {
+    const o = r.body.order;
+    log('logQuery','ok',`单 ${o.order_no}：${o.instrument}  ${o.old_seal} → ${o.new_seal}（WAL序号 ${o.seq}，${new Date(o.ts*1000).toLocaleString('zh-CN',{hour12:false})}）`);
+  } else {
+    log('logQuery','err',`未查到单 ${no}：${JSON.stringify(r.body)}`);
   }
 }
 refresh();

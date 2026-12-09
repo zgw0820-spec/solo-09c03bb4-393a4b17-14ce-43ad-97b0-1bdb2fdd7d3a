@@ -17,6 +17,9 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+from app.store import Store  # noqa: E402
+
 PORT = 8791
 BASE = f"http://127.0.0.1:{PORT}"
 
@@ -180,7 +183,50 @@ def main():
         st = state()
         check("T9 重启找回 4 笔完整换签", len(st["orders"]) == 4,
               f"orders={sorted(st['orders'], key=lambda o: o['seq']) and [o['order_no'] for o in st['orders']]}")
-        stop_server(p)
+        print("-- T10 查单/重试走磁盘索引：台账完整但常驻内存不随单量增长")
+        # 构造“旧版存档”：只有 WAL、没有 ledger.db，含 40 笔历史单。
+        # 启动应一次性建索引；之后查单/重试都点查，不再通读 WAL，
+        # 也不把整张单表读进常驻内存。
+        legacy_dir = os.path.join(tmp, "legacy")
+        os.makedirs(legacy_dir)
+        legacy_store = Store(legacy_dir, os.path.join(ROOT, "tests", "preset_test.json"))
+        legacy_store._wal.close()
+        legacy_store._db.close()
+        for suffix in ("", "-wal", "-shm"):
+            fp = os.path.join(legacy_dir, "ledger.db" + suffix)
+            if os.path.exists(fp):
+                os.remove(fp)
+        with open(os.path.join(legacy_dir, "wal.log"), "ab") as f:
+            for i in range(40):
+                rec = {"type": "replace", "order_no": f"L-{i:03d}", "instrument": "PG-XXX",
+                       "old_seal": f"O-{i:03d}", "new_seal": f"N-{i:03d}", "ts": time.time(),
+                       "seq": 8 + i}
+                f.write(Store._encode(rec))
+            os.fsync(f.fileno())
+        stop_server(p)  # 同一端口，先腾出给迁移演示实例
+        p_legacy, _ = start_server(legacy_dir, log_path)
+        try:
+            st = state()
+            check("T10 旧版 WAL 迁移：40 笔历史单全部入索引",
+                  st["orders_count"] == 40 and st["ledger"]["order_count"] == 40,
+                  f"orders_count={st.get('orders_count')}")
+            s, b = api("POST", "/api/replace", {"order_no": "L-007", "old_seal": "O-007"})
+            check("T10 历史旧单可凭原单重试（取回当次新号，wal_synced=0）",
+                  s == 200 and b["replayed"] and b["new_seal"] == "N-007"
+                  and b["wal_synced"] == 0, json.dumps(b, ensure_ascii=False))
+            check("T10 最早一笔旧单仍可按单号点查到",
+                  api("GET", "/api/orders/L-000")[1]["order"]["new_seal"] == "N-000")
+            check("T10 常驻台账列表只回最近一段，不随单量增长",
+                  len(st["orders"]) <= 50, f"returned={len(st['orders'])}")
+            # 迁移后的正常重启只补尾部，不再重放全量 WAL。
+            stop_server(p_legacy)
+            p_legacy, _ = start_server(legacy_dir, log_path)
+            st = state()
+            check("T10 二次启动不再全量重放（recovery.applied 只含尾部新帧）",
+                  st["wal"]["recovery"]["applied"] <= 1, json.dumps(st["wal"]["recovery"]))
+            check("T10 二次启动后旧单仍在", api("GET", "/api/orders/L-000")[0] == 200)
+        finally:
+            stop_server(p_legacy)
     finally:
         stop_server(p)
         shutil.rmtree(tmp, ignore_errors=True)

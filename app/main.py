@@ -18,6 +18,9 @@ from .store import Store
 
 DATA_DIR = os.environ.get("DATA_DIR", "data")
 PRESET = os.environ.get("PRESET", "seed/preset.json")
+# 页面台账只拉最近一段，避免单量增长把响应和渲染一起拖大；查单仍按单号点查。
+# /api/state 不带参数时仍返回全量，保持旧版 API 兼容。
+ORDERS_LIMIT = int(os.environ.get("ORDERS_LIMIT", "50"))
 STATIC = Path(__file__).parent / "static"
 
 app = FastAPI(title="压力表封签换签")
@@ -63,8 +66,12 @@ def get_seal(seal_no: str):
 
 
 @app.get("/api/state")
-def state():
-    return store.stats()
+def state(orders_limit: str | None = None):
+    """默认与旧版一致返回全量台账；页面传 orders_limit 只取最近一段。"""
+    limit = None
+    if orders_limit is not None:
+        limit = 0 if orders_limit.lower() == "all" else max(0, int(orders_limit))
+    return store.stats(limit)
 
 
 @app.post("/admin/kill")
